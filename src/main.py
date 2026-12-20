@@ -6,7 +6,7 @@ from storage import save_record_csv, save_records_json
 # ==============================================================================
 # 1. MQTT 連線參數與歷史紀錄容器初始化（對應驗收：W06–W07 list 容器）
 # ==============================================================================
-BROKER = "broker.emqx.io"
+BROKER = "mqtt.clearsky.idv.tw"
 PORT = 1883
 TOPIC_DATA = "fcu115iot/D1546703/data"      # 訂閱 ESP32 傳來的感測資料
 TOPIC_CTRL = "fcu115iot/D1546703/control"   # 發布遠端控制指令給 ESP32
