@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+# 機密設定檔（禁止上傳）
+esp32/wifi_config.py
+
+# 執行後產生的感測紀錄
+data/
+*.csv
+*.json
+!node_red/flow.json

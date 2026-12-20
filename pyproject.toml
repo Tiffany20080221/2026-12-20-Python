@@ -1,0 +1,19 @@
+[project]
+name = "2026-12-20-python"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Tiffany20080221", email = "D1546703@o365.fcu.edu.tw" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "paho-mqtt>=2.2.0",
+]
+
+[project.scripts]
+2026-12-20-python = "2026_12_20_python:main"
+
+[build-system]
+requires = ["uv_build>=0.12.13,<0.13.0"]
+build-backend = "uv_build"
