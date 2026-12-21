@@ -1,221 +1,276 @@
+import network
 import time
 import json
+import machine
 
-# ==============================================================================
-# 1. 硬體模組匯入與「無硬體防崩潰」保護（對應驗收：例外處理 / 沒有硬體也不崩潰）
-# ==============================================================================
-try:
-    import network                                  # ESP32 Wi-Fi 網路功能
-    from machine import Pin, PWM, time_pulse_us     # 腳位控制、PWM 音頻輸出、微秒計時
-    from umqtt.simple import MQTTClient             # MQTT 通訊協定客戶端
-    HARDWARE_AVAILABLE = True                       # 標記目前在真正的 ESP32 硬體上執行
-except ImportError as import_error:
-    # 如果在一般電腦（沒有 ESP32 韌體環境）執行，會進到這裡而不會直接報錯崩潰
-    HARDWARE_AVAILABLE = False
-    print(f"[警告] 偵測不到 ESP32 硬體模組（{import_error}），已進入無硬體保護模式。")
+from machine import Pin, PWM, time_pulse_us
+from umqtt.simple import MQTTClient
 
-# ==============================================================================
-# 2. 讀取外部設定檔（對應驗收：禁止硬寫 Wi-Fi 密碼，需分離至 wifi_config.py）
-# ==============================================================================
-try:
-    import wifi_config                              # 讀取存有真實 Wi-Fi 帳密的本地設定檔
-except ImportError:
-    wifi_config = None
-    print("[錯誤] 找不到 wifi_config.py，請先複製 wifi_config.example.py 並填入設定。")
+# =====================================
+# 1. 基本設定（完全保留你原本的 MQTT 與 Wi-Fi 設定）
+# =====================================
 
-# ==============================================================================
-# 3. MQTT Topic 設定與警報參數初始化
-# ==============================================================================
-STUDENT_ID = wifi_config.STUDENT_ID if wifi_config else "D1546703"
-# 發布（Publish）距離資料用的主題
-TOPIC_DATA_PUB = f"fcu115iot/{STUDENT_ID}/data".encode()
-# 訂閱（Subscribe）遠端控制指令用的主題
-TOPIC_CTRL_SUB = f"fcu115iot/{STUDENT_ID}/control".encode()
+STUDENT_ID = "D1546703"
 
-alarm_threshold_cm = 50.0   # 預設警報距離門檻：小於 50 公分就播放旋律
-buzzer_enabled = True       # 蜂鳴器總開關（可透過 MQTT 遠端關閉靜音）
+WIFI_SSID = "yi__02.21"
+WIFI_PASS = "0123456789"
 
-# 定義每個音符對應的頻率 (Hz)，REST 代表休止符（不發聲）
-NOTE_FREQUENCIES = {
-    "C4": 262, "D4": 294, "E4": 330,
-    "F4": 349, "G4": 392, "A4": 440, "REST": 0,
-}
+MQTT_BROKER = "mqtt.clearsky.idv.tw"
+MQTT_PORT = 1883
+MQTT_USER = "aita"
+MQTT_PASS = "AITAb109"
 
-# 定義要播放的旋律：格式為 (音符名稱, 持續秒數) -> 這裡是小星星前奏
-ALARM_MELODY = [
-    ("C4", 0.25), ("C4", 0.25), ("G4", 0.25), ("G4", 0.25),
-    ("A4", 0.25), ("A4", 0.25), ("G4", 0.50),
+CLIENT_ID = STUDENT_ID.encode()
+
+TOPIC = (STUDENT_ID + "/aita/esp32/dht11").encode()
+TOPIC_CMD = (STUDENT_ID + "/aita/esp32/cmd").encode()
+
+INTERVAL = 3
+
+# =====================================
+# 2. 超音波感測器
+# =====================================
+
+trig = Pin(5, Pin.OUT)
+echo = Pin(18, Pin.IN)
+
+trig.off()
+
+# =====================================
+# 3. 無源蜂鳴器設定（GPIO 19、使用 PWM 播放旋律）
+# =====================================
+
+BUZZER_PIN = 19
+buzzer = PWM(Pin(BUZZER_PIN))
+buzzer.duty(0)  # 開機預設靜音（若模組為低電平觸發，播完也會自動關閉）
+
+alarm_enabled = True
+
+# 提醒旋律：(頻率 Hz, 持續時間 ms)，0 代表休止符（停頓）
+MELODY = [
+    (523, 180),   # Do
+    (659, 180),   # Mi
+    (784, 180),   # Sol
+    (1047, 300),  # 高音 Do
+    (0, 100),     # 停頓
+    (784, 150),   # Sol
+    (1047, 350),  # 高音 Do
 ]
 
-# 只有在 ESP32 硬體環境下才初始化腳位，避免電腦端測試時報錯
-if HARDWARE_AVAILABLE:
-    trigger_pin = Pin(5, Pin.OUT)   # 超聲波發射腳 TRIG 接 GPIO 5
-    echo_pin = Pin(18, Pin.IN)      # 超聲波接收腳 ECHO 接 GPIO 18
-    buzzer_pwm = PWM(Pin(25))      # 無源蜂鳴器接 GPIO 25（透過 PWM 控制音高）
-    buzzer_pwm.duty(0)              # 開機先設為靜音（工作週期 0）
-
-
-# ==============================================================================
-# 4. 超聲波距離量測函式（對應驗收：自訂函式、docstring、感測器輸入）
-# ==============================================================================
-def get_distance() -> float | None:
-    """量測 HC-SR04 超聲波距離（公分）。"""
-    if not HARDWARE_AVAILABLE:
-        return None
-    # 發送一個 10 微秒的高電位脈衝，通知超聲波模組射出音波
-    trigger_pin.off()
-    time.sleep_us(2)
-    trigger_pin.on()
-    time.sleep_us(10)
-    trigger_pin.off()
-
-    # 計算 ECHO 腳維持高電位的時間（微秒），超過 30000us (30ms) 視為逾時
-    duration_us = time_pulse_us(echo_pin, 1, 30000)
-    if duration_us < 0:
-        return None
-    # 聲音來回距離公式：(時間 / 2) / 29.1 ≈ 公分，取到小數第 1 位
-    return round((duration_us / 2) / 29.1, 1)
-
-
-# ==============================================================================
-# 5. 蜂鳴器播放旋律函式（對應驗收：致動器輸出）
-# ==============================================================================
-def play_melody(melody: list) -> None:
-    """透過 PWM 驅動無源蜂鳴器播放指定旋律。"""
-    if not HARDWARE_AVAILABLE:
+def play_melody():
+    """使用 PWM 播放提醒旋律。"""
+    if not alarm_enabled:
         return
-    for note_name, duration_sec in melody:
-        frequency = NOTE_FREQUENCIES.get(note_name, 0)  # 查表取得音符頻率
-        if frequency > 0:
-            buzzer_pwm.freq(frequency)  # 設定聲音頻率（決定音高）
-            buzzer_pwm.duty(512)        # 打開音量（50% 工作週期，ESP32 滿值為 1023）
+    for freq, duration_ms in MELODY:
+        if freq == 0:
+            buzzer.duty(0)           # 休止符：靜音
         else:
-            buzzer_pwm.duty(0)          # 休止符：靜音
-        time.sleep(duration_sec)        # 維持這個音的拍子長度
-        buzzer_pwm.duty(0)              # 每個音之間短暫停頓，避免音符黏在一起
-        time.sleep(0.05)
+            buzzer.freq(freq)        # 設定音高頻率 (Hz)
+            buzzer.duty(512)         # 設定音量（50% 占空比）
+        time.sleep_ms(duration_ms)
+    buzzer.duty(0)                   # 播完關閉聲音
 
+# =====================================
+# 4. 超音波距離測量
+# =====================================
 
-# ==============================================================================
-# 6. Wi-Fi 連線函式
-# ==============================================================================
-def connect_wifi() -> bool:
-    """連線至 Wi-Fi 網路，最多嘗試 20 次避免無限卡死。"""
-    if not HARDWARE_AVAILABLE or wifi_config is None:
-        return False
-    wlan = network.WLAN(network.STA_IF) # 啟用 ESP32 的 Wi-Fi 基地台連線模式
-    wlan.active(True)
-    if not wlan.isconnected():
-        wlan.connect(wifi_config.WIFI_SSID, wifi_config.WIFI_PASS)
-        attempts = 0
-        # 最多等 20 次（每次 0.5 秒 = 10 秒），避免連不上時程式永久卡住
-        while not wlan.isconnected() and attempts < 20:
-            time.sleep(0.5)
-            attempts += 1
+def read_distance():
+    """測量距離並回傳公分數。"""
+    try:
+        trig.off()
+        time.sleep_us(3)
+        trig.on()
+        time.sleep_us(10)
+        trig.off()
+
+        duration = time_pulse_us(echo, 1, 40000)
+
+        if duration == -2:
+            print("未偵測到回波開始")
+            return None
+        elif duration == -1:
+            print("回波未正常結束")
+            return None
+
+        distance = duration * 0.0343 / 2
+
+        if distance < 2 or distance > 400:
+            print("超出測量範圍")
+            return None
+
+        return round(distance, 2)
+
+    except Exception as e:
+        print("超音波錯誤：", e)
+        return None
+
+# =====================================
+# 5. Wi-Fi 連線
+# =====================================
+
+def wifi_connect():
+    """連接Wi-Fi並等待取得IP。"""
+    print("Starting Wi-Fi...")
+    wlan = network.WLAN(network.STA_IF)
+
     if wlan.isconnected():
-        print("Wi-Fi 已連線:", wlan.ifconfig()[0])
-        return True
-    print("[錯誤] Wi-Fi 連線逾時。")
-    return False
+        print("Wi-Fi IP:", wlan.ifconfig()[0])
+        return wlan
 
+    print("Resetting Wi-Fi...")
+    wlan.active(False)
+    time.sleep(2)
+    wlan.active(True)
+    time.sleep(2)
 
-# ==============================================================================
-# 7. MQTT 訂閱回呼函式（對應驗收：MQTT Subscribe 遠端控制）
-# ==============================================================================
-def on_control_message(topic: bytes, msg: bytes) -> None:
-    """處理 MQTT 訂閱的控制指令，動態修改距離門檻或蜂鳴器開關。"""
-    global alarm_threshold_cm, buzzer_enabled   # 宣告要修改外部的全域變數
-    try:
-        # 將收到的 bytes 轉成文字，再解析成 JSON 字典
-        data = json.loads(msg.decode("utf-8"))
-        if "threshold" in data:
-            alarm_threshold_cm = float(data["threshold"])
-        if "buzzer" in data:
-            buzzer_enabled = bool(data["buzzer"])
-        print(f"已更新設定 -> 門檻: {alarm_threshold_cm:.1f} cm, 蜂鳴器: {buzzer_enabled}")
-    except Exception as parse_error:
-        print("無效的控制指令:", parse_error)
+    print("Connecting to:", WIFI_SSID)
+    wlan.connect(WIFI_SSID, WIFI_PASS)
 
+    for i in range(30):
+        if wlan.isconnected():
+            break
+        print("Waiting...", i + 1)
+        print("Status:", wlan.status())
+        time.sleep(1)
 
-# ==============================================================================
-# 8. 遞迴函式：指數退避重試連線 MQTT（對應驗收：W10 至少 1 個遞迴函式）
-# ==============================================================================
-def connect_mqtt_with_retry(client, retries_left: int = 3, delay_sec: float = 1.0) -> bool:
-    """使用遞迴實作指數退避重試連線至 MQTT Broker。"""
-    try:
-        client.connect()
-        client.subscribe(TOPIC_CTRL_SUB)  # 連上後順便訂閱控制主題
-        print("MQTT 已連線並訂閱:", TOPIC_CTRL_SUB.decode())
-        return True
-    except Exception as mqtt_error:
-        # 【遞迴終止條件】：如果剩餘重試次數 <= 0，就放棄並回傳 False
-        if retries_left <= 0:
-            print("MQTT 連線失敗，已達最大重試次數:", mqtt_error)
-            return False
-        # 等待時間每次乘以 2（1秒 -> 2秒 -> 4秒），避免短時間狂撞伺服器
-        print(f"MQTT 連線失敗 ({mqtt_error})，{delay_sec:.1f} 秒後重試...")
-        time.sleep(delay_sec)
-        # 【遞迴呼叫自己】：次數減 1，等待時間加倍
-        return connect_mqtt_with_retry(client, retries_left - 1, delay_sec * 2)
+    if not wlan.isconnected():
+        wlan.active(False)
+        raise RuntimeError("Wi-Fi connect failed")
 
+    print("Wi-Fi IP:", wlan.ifconfig()[0])
+    return wlan
 
-# ==============================================================================
-# 9. 主程式迴圈
-# ==============================================================================
-def main() -> None:
-    """主程式：量測超聲波距離、發布 MQTT，並在距離小於門檻時播放旋律。"""
-    # 若缺乏硬體或設定檔，直接提示並結束，不讓程式崩潰
-    if not HARDWARE_AVAILABLE or wifi_config is None:
-        print("[提示] 缺乏硬體或設定檔，程式已安全結束。")
-        return
+# =====================================
+# 6. MQTT 遠端控制
+# =====================================
 
-    if not connect_wifi():
-        return
+def mqtt_callback(topic, msg):
+    """接收Node-RED控制指令。"""
+    global alarm_enabled
+    print("收到指令：", msg)
 
-    # 建立 MQTT 物件並指定收到訂閱訊息時要呼叫 on_control_message
-    client = MQTTClient(
-        client_id=STUDENT_ID,
-        server=wifi_config.BROKER,
-        port=wifi_config.MQTT_PORT,
+    if topic == TOPIC_CMD:
+        if msg == b"ON":
+            alarm_enabled = True
+            print("蜂鳴器自動控制開啟")
+        elif msg == b"OFF":
+            alarm_enabled = False
+            buzzer.duty(0)
+            print("蜂鳴器關閉")
+
+# =====================================
+# 7. MQTT 連線
+# =====================================
+
+def mqtt_connect():
+    """連接MQTT伺服器並訂閱控制Topic。"""
+    c = MQTTClient(
+        CLIENT_ID,
+        MQTT_BROKER,
+        port=MQTT_PORT,
+        user=MQTT_USER.encode(),
+        password=MQTT_PASS.encode(),
+        keepalive=60
     )
-    client.set_callback(on_control_message)
+    c.set_callback(mqtt_callback)
+    c.connect()
+    c.subscribe(TOPIC_CMD)
 
-    # 使用上面的遞迴函式進行連線
-    if not connect_mqtt_with_retry(client):
-        return
+    print("MQTT connected:", MQTT_BROKER)
+    print("Publish Topic:", TOPIC)
+    print("Subscribe Topic:", TOPIC_CMD)
+    return c
 
-    # 進入無限迴圈，每 2 秒執行一次偵測與回報
-    while True:
-        try:
-            client.check_msg()          # 檢查有沒有收到遠端發來的控制指令
-            dist_val = get_distance()   # 呼叫超聲波函式取得距離
+# =====================================
+# 8. 主程式
+# =====================================
 
-            # 判斷條件：有成功讀到距離，且小於門檻（預設 50 公分）
-            is_alarm = dist_val is not None and dist_val < alarm_threshold_cm
+def main():
+    """執行超音波距離讀取、無源蜂鳴器旋律控制與MQTT傳輸。"""
+    client = None
+    wlan = network.WLAN(network.STA_IF)
 
-            # 把資料打包成字典（dict），準備轉成 JSON 傳送
-            payload = {
-                "sid": STUDENT_ID,
-                "distance": dist_val,
-                "alarm": is_alarm,
-            }
+    print("================================")
+    print("門口接近警報系統")
+    print("學號：", STUDENT_ID)
+    print("================================")
+    time.sleep(2)
 
-            msg = json.dumps(payload)           # 將字典轉為 JSON 字串
-            client.publish(TOPIC_DATA_PUB, msg) # 發布（Publish）到 MQTT Broker
-            print("已發送:", msg)
+    try:
+        while True:
+            # 讀取距離
+            distance = read_distance()
 
-            # 如果觸發警報且蜂鳴器沒被遠端靜音，就播放旋律
-            if is_alarm and buzzer_enabled:
-                print(f"距離 {dist_val:.1f} cm < {alarm_threshold_cm:.1f} cm，蜂鳴器播放旋律！")
-                play_melody(ALARM_MELODY)
+            # 距離小於 50 公分時播放旋律
+            alarm_triggered = False
+            if distance is not None and distance < 50:
+                print("警告：距離小於 50 公分，播放旋律！")
+                play_melody()
+                alarm_triggered = True
+            else:
+                buzzer.duty(0)
 
-        except Exception as loop_error:
-            # 單次讀取或發送失敗時只印出錯誤，不讓整個迴圈掛掉
-            print("讀取或發送失敗:", loop_error)
+            # 顯示感測資料
+            print("================================")
+            print("距離：", distance, "cm")
+            print("警報：", "響鈴中" if alarm_triggered else "待機")
+            print("================================")
 
-        time.sleep(2)  # 休息 2 秒後進行下一輪偵測
+            # 建立JSON資料
+            payload = json.dumps({
+                "distance": distance,
+                "alarm": alarm_triggered
+            })
 
+            try:
+                # 檢查Wi-Fi連線
+                if not wlan.isconnected():
+                    client = None
+                    wlan = wifi_connect()
 
-# 只有直接執行這個檔案時才會啟動 main()（對應驗收：W11 模組與套件）
+                # 檢查MQTT連線
+                if client is None:
+                    client = mqtt_connect()
+
+                # 接收遠端控制指令
+                client.check_msg()
+
+                # 發布MQTT資料
+                client.publish(
+                    TOPIC,
+                    payload.encode(),
+                    retain=False,
+                    qos=0
+                )
+                print("Published:", payload)
+
+            except Exception as e:
+                print("連線錯誤：", e)
+                print("準備重新連線...")
+                if client is not None:
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        pass
+                client = None
+
+            # 等待3秒
+            time.sleep(INTERVAL)
+
+    except KeyboardInterrupt:
+        print("程式停止")
+
+    finally:
+        buzzer.duty(0)
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+
+# =====================================
+# 9. 執行程式
+# =====================================
+
 if __name__ == "__main__":
     main()
