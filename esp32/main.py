@@ -37,12 +37,12 @@ echo = Pin(18, Pin.IN)
 trig.off()
 
 # =====================================
-# 3. 無源蜂鳴器設定（GPIO 19、使用 PWM 播放旋律）
+# 3. 無源蜂鳴器設定（GPIO 19、低電平觸發 PWM）
 # =====================================
 
 BUZZER_PIN = 19
 buzzer = PWM(Pin(BUZZER_PIN))
-buzzer.duty(0)  # 開機預設靜音（若模組為低電平觸發，播完也會自動關閉）
+buzzer.duty(1023)  # 低電平觸發：1023（高電平）才是靜音，0 會一直叫！
 
 alarm_enabled = True
 
@@ -57,19 +57,23 @@ MELODY = [
     (1047, 350),  # 高音 Do
 ]
 
+def buzzer_off():
+    """真正關閉低電平觸發蜂鳴器（設為高電平 1023）。"""
+    buzzer.duty(1023)
+
 def play_melody():
     """使用 PWM 播放提醒旋律。"""
     if not alarm_enabled:
+        buzzer_off()
         return
     for freq, duration_ms in MELODY:
         if freq == 0:
-            buzzer.duty(0)           # 休止符：靜音
+            buzzer_off()             # 休止符：靜音
         else:
             buzzer.freq(freq)        # 設定音高頻率 (Hz)
             buzzer.duty(512)         # 設定音量（50% 占空比）
         time.sleep_ms(duration_ms)
-    buzzer.duty(0)                   # 播完關閉聲音
-
+    buzzer_off()                     # 播完立刻靜音
 # =====================================
 # 4. 超音波距離測量
 # =====================================

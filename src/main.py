@@ -1,100 +1,281 @@
+import network
+import time
 import json
-import paho.mqtt.client as mqtt
-# 匯入自己寫的儲存模組（對應驗收：W11 程式拆成多個 .py 模組）
-from storage import save_record_csv, save_records_json
+import machine
 
-# ==============================================================================
-# 1. MQTT 連線參數與歷史紀錄容器初始化（對應驗收：W06–W07 list 容器）
-# ==============================================================================
-BROKER = "mqtt.clearsky.idv.tw"
-PORT = 1883
-TOPIC_DATA = "fcu115iot/D1546703/data"      # 訂閱 ESP32 傳來的感測資料
-TOPIC_CTRL = "fcu115iot/D1546703/control"   # 發布遠端控制指令給 ESP32
+from machine import Pin, PWM, time_pulse_us
+from umqtt.simple import MQTTClient
 
-# 用 list 存放程式啟動後收到的所有歷史讀數（每一筆都是 dict）
-history_records = []
+# =====================================
+# 1. 基本設定（完全保留你原本的 MQTT 與 Wi-Fi 設定）
+# =====================================
 
+STUDENT_ID = "D1546703"
 
-# ==============================================================================
-# 2. MQTT 連線成功回呼函式
-# ==============================================================================
-def on_connect(client, userdata, flags, rc, properties=None):
-    """當成功連線至 MQTT Broker 時自動觸發，並訂閱資料主題。"""
-    print(f"已連線到 MQTT Broker，訂閱主題：{TOPIC_DATA}")
-    client.subscribe(TOPIC_DATA)
+WIFI_SSID = "yi__02.21"
+WIFI_PASS = "0123456789"
 
+MQTT_BROKER = "mqtt.clearsky.idv.tw"
+MQTT_PORT = 1883
+MQTT_USER = "aita"
+MQTT_PASS = "AITAb109"
 
-# ==============================================================================
-# 3. MQTT 收到訊息回呼函式（對應驗收：W02–W03 f-string 精度控制、W12 例外處理）
-# ==============================================================================
-def on_message(client, userdata, msg):
-    """當收到 ESP32 發布的距離資料時，解析、印出並存檔。"""
-    try:
-        # 將收到的 bytes 訊息解碼為字串，再解析成 Python 字典（dict）
-        data = json.loads(msg.payload.decode("utf-8"))
-        dist = data.get("distance")     # 取得距離（可能為 float 或 None）
-        alarm = data.get("alarm")       # 取得警報狀態（bool）
+CLIENT_ID = STUDENT_ID.encode()
 
-        # 使用 f-string 格式化輸出，:.1f 控制小數點後顯示 1 位
-        if dist is not None:
-            print(f"[收到資料] 距離：{dist:.1f} cm | 警報：{alarm}")
+TOPIC = (STUDENT_ID + "/aita/esp32/dht11").encode()
+TOPIC_CMD = (STUDENT_ID + "/aita/esp32/cmd").encode()
+
+INTERVAL = 3
+
+# =====================================
+# 2. 超音波感測器
+# =====================================
+
+trig = Pin(5, Pin.OUT)
+echo = Pin(18, Pin.IN)
+
+trig.off()
+
+# =====================================
+# 3. 無源蜂鳴器設定（GPIO 19、低電平觸發 PWM）
+# =====================================
+
+BUZZER_PIN = 19
+buzzer = PWM(Pin(BUZZER_PIN))
+buzzer.duty(1023)  # 低電平觸發：1023（高電平）才是靜音，0 會一直叫！
+
+alarm_enabled = True
+
+# 提醒旋律：(頻率 Hz, 持續時間 ms)，0 代表休止符（停頓）
+MELODY = [
+    (523, 180),   # Do
+    (659, 180),   # Mi
+    (784, 180),   # Sol
+    (1047, 300),  # 高音 Do
+    (0, 100),     # 停頓
+    (784, 150),   # Sol
+    (1047, 350),  # 高音 Do
+]
+
+def buzzer_off():
+    """真正關閉低電平觸發蜂鳴器（設為高電平 1023）。"""
+    buzzer.duty(1023)
+
+def play_melody():
+    """使用 PWM 播放提醒旋律。"""
+    if not alarm_enabled:
+        buzzer_off()
+        return
+    for freq, duration_ms in MELODY:
+        if freq == 0:
+            buzzer_off()             # 休止符：靜音
         else:
-            print(f"[收到資料] 距離：逾時(None) | 警報：{alarm}")
+            buzzer.freq(freq)        # 設定音高頻率 (Hz)
+            buzzer.duty(512)         # 設定音量（50% 占空比）
+        time.sleep_ms(duration_ms)
+    buzzer_off()                     # 播完立刻靜音
+# =====================================
+# 4. 超音波距離測量
+# =====================================
 
-        # 將這筆資料加入歷史紀錄清單（list），並同步寫入 CSV 與 JSON 檔案
-        history_records.append(data)
-        save_record_csv(data)
-        save_records_json(history_records)
+def read_distance():
+    """測量距離並回傳公分數。"""
+    try:
+        trig.off()
+        time.sleep_us(3)
+        trig.on()
+        time.sleep_us(10)
+        trig.off()
+
+        duration = time_pulse_us(echo, 1, 40000)
+
+        if duration == -2:
+            print("未偵測到回波開始")
+            return None
+        elif duration == -1:
+            print("回波未正常結束")
+            return None
+
+        distance = duration * 0.0343 / 2
+
+        if distance < 2 or distance > 400:
+            print("超出測量範圍")
+            return None
+
+        return round(distance, 2)
+
     except Exception as e:
-        # 若收到格式錯誤的 JSON 訊息，印出錯誤而不讓程式當機
-        print(f"[錯誤] 解析資料失敗：{e}")
+        print("超音波錯誤：", e)
+        return None
 
+# =====================================
+# 5. Wi-Fi 連線
+# =====================================
 
-# ==============================================================================
-# 4. 主程式與 CLI 互動介面（對應驗收：W02–W03 input() 驗證與流程控制）
-# ==============================================================================
+def wifi_connect():
+    """連接Wi-Fi並等待取得IP。"""
+    print("Starting Wi-Fi...")
+    wlan = network.WLAN(network.STA_IF)
+
+    if wlan.isconnected():
+        print("Wi-Fi IP:", wlan.ifconfig()[0])
+        return wlan
+
+    print("Resetting Wi-Fi...")
+    wlan.active(False)
+    time.sleep(2)
+    wlan.active(True)
+    time.sleep(2)
+
+    print("Connecting to:", WIFI_SSID)
+    wlan.connect(WIFI_SSID, WIFI_PASS)
+
+    for i in range(30):
+        if wlan.isconnected():
+            break
+        print("Waiting...", i + 1)
+        print("Status:", wlan.status())
+        time.sleep(1)
+
+    if not wlan.isconnected():
+        wlan.active(False)
+        raise RuntimeError("Wi-Fi connect failed")
+
+    print("Wi-Fi IP:", wlan.ifconfig()[0])
+    return wlan
+
+# =====================================
+# 6. MQTT 遠端控制
+# =====================================
+
+def mqtt_callback(topic, msg):
+    """接收Node-RED控制指令。"""
+    global alarm_enabled
+    print("收到指令：", msg)
+
+    if topic == TOPIC_CMD:
+        if msg == b"ON":
+            alarm_enabled = True
+            print("蜂鳴器自動控制開啟")
+        elif msg == b"OFF":
+            alarm_enabled = False
+            buzzer.duty(0)
+            print("蜂鳴器關閉")
+
+# =====================================
+# 7. MQTT 連線
+# =====================================
+
+def mqtt_connect():
+    """連接MQTT伺服器並訂閱控制Topic。"""
+    c = MQTTClient(
+        CLIENT_ID,
+        MQTT_BROKER,
+        port=MQTT_PORT,
+        user=MQTT_USER.encode(),
+        password=MQTT_PASS.encode(),
+        keepalive=60
+    )
+    c.set_callback(mqtt_callback)
+    c.connect()
+    c.subscribe(TOPIC_CMD)
+
+    print("MQTT connected:", MQTT_BROKER)
+    print("Publish Topic:", TOPIC)
+    print("Subscribe Topic:", TOPIC_CMD)
+    return c
+
+# =====================================
+# 8. 主程式
+# =====================================
+
 def main():
-    """啟動 MQTT 背景接收迴圈，並提供終端機介面讓使用者動態修改警報門檻。"""
-    # 建立 MQTT Client（使用 paho-mqtt 2.x 的 Callback API 版本）
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    client.on_connect = on_connect
-    client.on_message = on_message
-    client.connect(BROKER, PORT, 60)
+    """執行超音波距離讀取、無源蜂鳴器旋律控制與MQTT傳輸。"""
+    client = None
+    wlan = network.WLAN(network.STA_IF)
 
-    # loop_start() 會開一條背景執行緒持續接收 MQTT 訊息，才不會卡住下面的 input()
-    client.loop_start()
-
-    print("=== ESP32 超聲波警報系統 CLI 控制台 ===")
-    print("輸入數字可動態修改警報距離門檻（cm），輸入 q 離開。")
+    print("================================")
+    print("門口接近警報系統")
+    print("學號：", STUDENT_ID)
+    print("================================")
+    time.sleep(2)
 
     try:
         while True:
-            # 讀取使用者輸入，並用 strip() 去除前後多餘的空白鍵
-            user_input = input("請輸入新門檻 (cm) 或 q: ").strip()
-            # 如果輸入 q 或 Q，就跳出迴圈準備結束程式
-            if user_input.lower() == "q":
-                break
+            # 讀取距離
+            distance = read_distance()
+
+            # 距離小於 50 公分時播放旋律
+            alarm_triggered = False
+            if distance is not None and distance < 50:
+                print("警告：距離小於 50 公分，播放旋律！")
+                play_melody()
+                alarm_triggered = True
+            else:
+                buzzer.duty(0)
+
+            # 顯示感測資料
+            print("================================")
+            print("距離：", distance, "cm")
+            print("警報：", "響鈴中" if alarm_triggered else "待機")
+            print("================================")
+
+            # 建立JSON資料
+            payload = json.dumps({
+                "distance": distance,
+                "alarm": alarm_triggered
+            })
+
             try:
-                # 嘗試將輸入的文字轉成浮點數
-                threshold = float(user_input)
-                # 數值範圍驗證：距離門檻必須大於 0
-                if threshold <= 0:
-                    print("請輸入大於 0 的數字。")
-                    continue
-                # 打包成 JSON 字串，發布到控制主題通知 ESP32 修改門檻
-                payload = json.dumps({"threshold": threshold})
-                client.publish(TOPIC_CTRL, payload)
-                print(f"已發送新門檻：{threshold:.1f} cm")
-            except ValueError:
-                # 使用者輸入非數字文字時（例如打錯字）捕捉例外並提示重輸
-                print("輸入無效，請輸入數字（例如 30）或 q。")
+                # 檢查Wi-Fi連線
+                if not wlan.isconnected():
+                    client = None
+                    wlan = wifi_connect()
+
+                # 檢查MQTT連線
+                if client is None:
+                    client = mqtt_connect()
+
+                # 接收遠端控制指令
+                client.check_msg()
+
+                # 發布MQTT資料
+                client.publish(
+                    TOPIC,
+                    payload.encode(),
+                    retain=False,
+                    qos=0
+                )
+                print("Published:", payload)
+
+            except Exception as e:
+                print("連線錯誤：", e)
+                print("準備重新連線...")
+                if client is not None:
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        pass
+                client = None
+
+            # 等待3秒
+            time.sleep(INTERVAL)
+
+    except KeyboardInterrupt:
+        print("程式停止")
+
     finally:
-        # 無論正常離開或按 Ctrl+C，都確保先停止背景執行緒再斷開 MQTT 連線
-        client.loop_stop()
-        client.disconnect()
-        print("已安全關閉程式。")
+        buzzer.duty(0)
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
 
+# =====================================
+# 9. 執行程式
+# =====================================
 
-# 只有直接執行這個檔案時才啟動 main()（對應驗收：W11）
 if __name__ == "__main__":
     main()
+
